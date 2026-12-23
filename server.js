@@ -28,15 +28,28 @@ function formatFolderName(folder) {
 
 async function listAppDirectories() {
   const entries = await fs.readdir(ROOT_DIR, { withFileTypes: true });
-  return entries
-    .filter(
-      (entry) =>
-        entry.isDirectory() &&
-        !entry.name.startsWith('.') &&
-        !IGNORED_DIRS.has(entry.name)
-    )
-    .map((entry) => entry.name)
-    .sort((a, b) => a.localeCompare(b));
+  const dirs = [];
+
+  for (const entry of entries) {
+    if (entry.name.startsWith('.') || IGNORED_DIRS.has(entry.name)) {
+      continue;
+    }
+
+    if (entry.isDirectory()) {
+      dirs.push(entry.name);
+    } else if (entry.isSymbolicLink()) {
+      try {
+        const stats = await fs.stat(path.join(ROOT_DIR, entry.name));
+        if (stats.isDirectory()) {
+          dirs.push(entry.name);
+        }
+      } catch {
+        // Ignore broken symlinks.
+      }
+    }
+  }
+
+  return dirs.sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
 }
 
 async function getApps() {

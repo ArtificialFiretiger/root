@@ -1,10 +1,25 @@
 <?php
-$dirs = glob('*', GLOB_ONLYDIR) ?: [];
+$dirs = [];
+$ignoredDirs = ['node_modules'];
+$entries = @scandir(__DIR__);
+
+if (is_array($entries)) {
+    foreach ($entries as $entry) {
+        if ($entry === '.' || $entry === '..' || $entry[0] === '.' || in_array($entry, $ignoredDirs, true)) {
+            continue;
+        }
+        if (is_dir(__DIR__ . DIRECTORY_SEPARATOR . $entry)) {
+            $dirs[] = $entry;
+        }
+    }
+    natcasesort($dirs);
+    $dirs = array_values($dirs);
+}
 
 $apps = [];
 
 foreach ($dirs as $dir) {
-    $metadataFile = $dir . '/metadata.json';
+    $metadataFile = __DIR__ . DIRECTORY_SEPARATOR . $dir . DIRECTORY_SEPARATOR . 'metadata.json';
 
     // Default values if metadata.json is missing
     $app = [
@@ -13,7 +28,7 @@ foreach ($dirs as $dir) {
         'description' => 'No description available.'
     ];
 
-    if (file_exists($metadataFile)) {
+    if (is_file($metadataFile) && is_readable($metadataFile)) {
         $json = file_get_contents($metadataFile);
         $metadata = json_decode($json, true);
 
