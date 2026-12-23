@@ -13,6 +13,8 @@ jobs:
     timeout-minutes: 30
 
     steps:
+      - name: dir
+        run: ls-lah
       - name: FTP Deploy
         env:
           FTP_HOST: ${{ secrets.FTP_SERVER }}
