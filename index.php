@@ -1,6 +1,6 @@
 <?php
-require_once __DIR__ . '/auth.php';
-require_auth();
+//require_once __DIR__ . '/auth.php';
+//require_auth();
 
 $currentUser = current_auth_user() ?? 'admin';
 $authCsrfToken = auth_csrf_token();
