@@ -50,13 +50,14 @@ function start_auth_session(): void
         @ini_set('session.cookie_httponly', '1');
     }
 
+    $isHttps = auth_is_https();
     $cookieParams = [
         'lifetime' => 0,
         'path' => '/',
         'domain' => '',
-        'secure' => auth_is_https(),
+        'secure' => $isHttps,
         'httponly' => true,
-        'samesite' => 'Lax',
+        'samesite' => $isHttps ? 'None' : 'Lax',
     ];
 
     if (PHP_VERSION_ID >= 70300) {
@@ -276,10 +277,62 @@ function auth_clear_failures(): void
     }
 }
 
+function auth_base_path(): string
+{
+    $authDir = realpath(__DIR__);
+    $docRoot = !empty($_SERVER['DOCUMENT_ROOT']) ? realpath((string) $_SERVER['DOCUMENT_ROOT']) : false;
+
+    if ($authDir !== false && $docRoot !== false) {
+        $normAuth = rtrim(str_replace('\\', '/', $authDir), '/');
+        $normDoc = rtrim(str_replace('\\', '/', $docRoot), '/');
+
+        if ($normAuth === $normDoc) {
+            return '/';
+        }
+
+        if ($normDoc === '' || strpos($normAuth, $normDoc . '/') === 0) {
+            $rel = substr($normAuth, strlen($normDoc));
+            return '/' . trim($rel, '/') . '/';
+        }
+    }
+
+    if ($authDir !== false && !empty($_SERVER['SCRIPT_FILENAME']) && !empty($_SERVER['SCRIPT_NAME'])) {
+        $scriptDir = realpath(dirname((string) $_SERVER['SCRIPT_FILENAME']));
+        if ($scriptDir !== false) {
+            $normAuth = rtrim(str_replace('\\', '/', $authDir), '/');
+            $normScript = rtrim(str_replace('\\', '/', $scriptDir), '/');
+
+            if ($normScript === $normAuth) {
+                $urlDir = str_replace('\\', '/', dirname((string) $_SERVER['SCRIPT_NAME']));
+                return $urlDir === '/' || $urlDir === '.' ? '/' : '/' . trim($urlDir, '/') . '/';
+            }
+
+            if (strpos($normScript, $normAuth . '/') === 0) {
+                $extra = trim(substr($normScript, strlen($normAuth)), '/');
+                $depth = $extra === '' ? 0 : count(explode('/', $extra));
+                $urlDir = trim(str_replace('\\', '/', dirname((string) $_SERVER['SCRIPT_NAME'])), '/');
+                $parts = $urlDir === '' || $urlDir === '.' ? [] : explode('/', $urlDir);
+                if (count($parts) >= $depth) {
+                    $baseParts = array_slice($parts, 0, count($parts) - $depth);
+                    return empty($baseParts) ? '/' : '/' . implode('/', $baseParts) . '/';
+                }
+            }
+        }
+    }
+
+    return '/';
+}
+
+function auth_endpoint_url(): string
+{
+    return auth_base_path() . 'auth.php';
+}
+
 function auth_sanitize_redirect(?string $target): string
 {
+    $fallback = auth_base_path();
     if (!is_string($target)) {
-        return './';
+        return $fallback;
     }
     $target = trim($target);
     if (
@@ -289,7 +342,7 @@ function auth_sanitize_redirect(?string $target): string
         strpos($target, '\\') !== false ||
         preg_match('/[\r\n]/', $target)
     ) {
-        return './';
+        return $fallback;
     }
     return $target;
 }
@@ -326,15 +379,16 @@ function auth_logout(): void
     session_destroy();
 }
 
-function require_auth(string $loginPath = 'auth.php'): void
+function require_auth(?string $loginPath = null): void
 {
     if (is_authenticated()) {
         return;
     }
 
-    $currentUri = isset($_SERVER['REQUEST_URI']) ? auth_sanitize_redirect((string) $_SERVER['REQUEST_URI']) : './';
-    $separator = strpos($loginPath, '?') === false ? '?' : '&';
-    header('Location: ' . $loginPath . $separator . 'next=' . rawurlencode($currentUri));
+    $targetLogin = ($loginPath !== null && $loginPath !== '') ? $loginPath : auth_endpoint_url();
+    $currentUri = isset($_SERVER['REQUEST_URI']) ? auth_sanitize_redirect((string) $_SERVER['REQUEST_URI']) : auth_base_path();
+    $separator = strpos($targetLogin, '?') === false ? '?' : '&';
+    header('Location: ' . $targetLogin . $separator . 'next=' . rawurlencode($currentUri));
     exit;
 }
 
@@ -344,9 +398,9 @@ function auth_esc(string $value): string
 }
 
 // Run the web endpoint only when auth.php is requested directly.
-$isDirectRequest =
-    !empty($_SERVER['SCRIPT_FILENAME']) &&
-    realpath((string) $_SERVER['SCRIPT_FILENAME']) === realpath(__FILE__);
+$isDirectRequest = !empty($_SERVER['SCRIPT_FILENAME'])
+    ? realpath((string) $_SERVER['SCRIPT_FILENAME']) === realpath(__FILE__)
+    : (count(get_included_files()) === 1);
 
 if ($isDirectRequest) {
     header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
@@ -360,7 +414,8 @@ if ($isDirectRequest) {
     $needsSetup = $credentials === null;
     $error = '';
     $notice = '';
-    $next = auth_sanitize_redirect($_POST['next'] ?? $_GET['next'] ?? './');
+    $authUrl = auth_endpoint_url();
+    $next = auth_sanitize_redirect($_POST['next'] ?? $_GET['next'] ?? auth_base_path());
     $usernameInput = '';
 
     $requestMethod = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
@@ -691,7 +746,7 @@ body {
 
         <div class="actions-row">
             <a class="btn btn-primary" href="<?= auth_esc($next) ?>">Open App Directory</a>
-            <form method="post" action="auth.php" class="auth-form">
+            <form method="post" action="<?= auth_esc($authUrl) ?>" class="auth-form">
                 <input type="hidden" name="action" value="logout">
                 <input type="hidden" name="csrf_token" value="<?= auth_esc($csrfToken) ?>">
                 <button type="submit" class="btn btn-secondary">Sign out</button>
@@ -707,7 +762,7 @@ body {
             <div class="alert alert-error" role="alert"><?= auth_esc($error) ?></div>
         <?php endif; ?>
 
-        <form method="post" action="auth.php" class="auth-form" autocomplete="off">
+        <form method="post" action="<?= auth_esc($authUrl) ?>" class="auth-form" autocomplete="off">
             <input type="hidden" name="action" value="setup">
             <input type="hidden" name="csrf_token" value="<?= auth_esc($csrfToken) ?>">
             <input type="hidden" name="next" value="<?= auth_esc($next) ?>">
@@ -755,8 +810,8 @@ body {
         </form>
 
         <footer class="auth-footer">
+            <span>First-run setup</span>
             <span>Locked after first save</span>
-            <a href="./">Back to directory</a>
         </footer>
     <?php else: ?>
         <header class="auth-header">
@@ -772,7 +827,7 @@ body {
             <div class="alert alert-notice" role="status"><?= auth_esc($notice) ?></div>
         <?php endif; ?>
 
-        <form method="post" action="auth.php" class="auth-form">
+        <form method="post" action="<?= auth_esc($authUrl) ?>" class="auth-form">
             <input type="hidden" name="action" value="login">
             <input type="hidden" name="csrf_token" value="<?= auth_esc($csrfToken) ?>">
             <input type="hidden" name="next" value="<?= auth_esc($next) ?>">
@@ -805,7 +860,7 @@ body {
 
         <footer class="auth-footer">
             <span>Protected session</span>
-            <a href="./">Back to directory</a>
+            <span>App Directory</span>
         </footer>
     <?php endif; ?>
 </main>

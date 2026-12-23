@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -10,6 +11,16 @@ const PORT = Number(process.env.PORT) || 3000;
 const HOST = '0.0.0.0';
 
 const IGNORED_DIRS = new Set(['node_modules']);
+const SESSION_COOKIE_NAME = 'app_dir_session';
+const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+const AUTH_MIN_PASSWORD_LEN = 8;
+const AUTH_MAX_ATTEMPTS = 5;
+const AUTH_LOCKOUT_MS = 15 * 60 * 1000;
+
+// In-memory state for Node preview runtime (PHP host persists in .auth-config.php & PHP sessions).
+const sessions = new Map();
+const loginAttempts = new Map();
+let claimedAccount = null;
 
 function escapeHtml(value) {
   return String(value)
@@ -24,6 +35,221 @@ function formatFolderName(folder) {
   return folder
     .replace(/[-_]/g, ' ')
     .replace(/(?:^|\s)\S/g, (char) => char.toUpperCase());
+}
+
+function parseCookies(cookieHeader) {
+  const result = {};
+  if (!cookieHeader || typeof cookieHeader !== 'string') {
+    return result;
+  }
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        result[key] = decodeURIComponent(val);
+      } catch {
+        result[key] = val;
+      }
+    }
+  }
+  return result;
+}
+
+function isHttpsRequest(req) {
+  if (req.secure) return true;
+  const proto = req.get('x-forwarded-proto');
+  if (typeof proto === 'string') {
+    return proto.split(',')[0].trim().toLowerCase() === 'https';
+  }
+  return false;
+}
+
+function buildCookieString(name, value, isHttps, maxAgeSeconds = null) {
+  const attrs = [`${name}=${encodeURIComponent(value)}`, 'Path=/', 'HttpOnly'];
+  if (isHttps) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  if (typeof maxAgeSeconds === 'number') {
+    attrs.push(`Max-Age=${maxAgeSeconds}`);
+  }
+  return attrs.join('; ');
+}
+
+function getOrCreateSession(req, res) {
+  const cookies = parseCookies(req.headers.cookie);
+  const existingId = cookies[SESSION_COOKIE_NAME];
+  const now = Date.now();
+
+  if (existingId && sessions.has(existingId)) {
+    const session = sessions.get(existingId);
+    if (session.authenticatedAt && now - session.authenticatedAt > SESSION_TTL_MS) {
+      session.user = null;
+      session.authenticatedAt = null;
+    }
+    return session;
+  }
+
+  const id = crypto.randomBytes(32).toString('hex');
+  const session = {
+    id,
+    user: null,
+    authenticatedAt: null,
+    csrfToken: crypto.randomBytes(32).toString('hex'),
+  };
+  sessions.set(id, session);
+  res.append('Set-Cookie', buildCookieString(SESSION_COOKIE_NAME, id, isHttpsRequest(req)));
+  return session;
+}
+
+function rotateSession(req, res, oldSession, user) {
+  if (oldSession && oldSession.id) {
+    sessions.delete(oldSession.id);
+  }
+  const id = crypto.randomBytes(32).toString('hex');
+  const session = {
+    id,
+    user: user || null,
+    authenticatedAt: user ? Date.now() : null,
+    csrfToken: crypto.randomBytes(32).toString('hex'),
+  };
+  sessions.set(id, session);
+  res.append('Set-Cookie', buildCookieString(SESSION_COOKIE_NAME, id, isHttpsRequest(req)));
+  return session;
+}
+
+function sanitizeRedirect(target) {
+  if (typeof target !== 'string') return '/';
+  const trimmed = target.trim();
+  if (
+    trimmed === '' ||
+    trimmed[0] !== '/' ||
+    (trimmed.length > 1 && (trimmed[1] === '/' || trimmed[1] === '\\')) ||
+    trimmed.includes('\\') ||
+    /[\r\n]/.test(trimmed)
+  ) {
+    return '/';
+  }
+  return trimmed;
+}
+
+function safeTimingEqual(a, b) {
+  const bufA = Buffer.from(String(a), 'utf8');
+  const bufB = Buffer.from(String(b), 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function hashPasswordScrypt(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPasswordScrypt(password, stored) {
+  const [salt, expectedHex] = String(stored).split(':');
+  if (!salt || !expectedHex) return false;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const expected = Buffer.from(expectedHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+function getConfiguredCredentials() {
+  const envUser = (process.env.AUTH_USERNAME || '').trim() || 'admin';
+  const envPass = (process.env.AUTH_PASSWORD || '').trim();
+  const envHash = (process.env.AUTH_PASSWORD_HASH || '').trim();
+
+  if (envPass) {
+    return {
+      source: 'env-plain',
+      username: envUser,
+      passwordPlain: envPass,
+      scryptHash: null,
+    };
+  }
+
+  if (envHash && envHash.includes(':') && !envHash.startsWith('$')) {
+    return {
+      source: 'env-scrypt',
+      username: envUser,
+      passwordPlain: null,
+      scryptHash: envHash,
+    };
+  }
+
+  if (claimedAccount) {
+    return claimedAccount;
+  }
+
+  return null;
+}
+
+function verifyLoginCredentials(username, password) {
+  const creds = getConfiguredCredentials();
+  if (!creds) return null;
+
+  const userOk = safeTimingEqual(creds.username.toLowerCase(), String(username).toLowerCase());
+  if (!userOk) return null;
+
+  if (creds.scryptHash) {
+    return verifyPasswordScrypt(password, creds.scryptHash) ? creds.username : null;
+  }
+  if (creds.passwordPlain != null) {
+    return safeTimingEqual(creds.passwordPlain, password) ? creds.username : null;
+  }
+  return null;
+}
+
+function isSameOriginPost(req) {
+  const origin = req.get('origin');
+  if (!origin) {
+    // Allow form submissions without Origin only if X-Requested-With is set or referer matches host
+    const referer = req.get('referer');
+    if (!referer) return Boolean(req.get('x-requested-with'));
+    try {
+      const refHost = new URL(referer).host;
+      const expectedHost = req.get('x-forwarded-host') || req.get('host');
+      return Boolean(expectedHost && refHost === expectedHost);
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const originHost = new URL(origin).host;
+    const expectedHost = req.get('x-forwarded-host') || req.get('host');
+    return Boolean(expectedHost && originHost === expectedHost);
+  } catch {
+    return false;
+  }
+}
+
+function getRateLimitState(ip) {
+  const now = Date.now();
+  const entry = loginAttempts.get(ip);
+  if (!entry) return { count: 0, windowStart: now, lockedUntil: 0 };
+  if (entry.lockedUntil > 0 && entry.lockedUntil <= now) {
+    loginAttempts.delete(ip);
+    return { count: 0, windowStart: now, lockedUntil: 0 };
+  }
+  if (entry.lockedUntil === 0 && now - entry.windowStart > AUTH_LOCKOUT_MS) {
+    loginAttempts.delete(ip);
+    return { count: 0, windowStart: now, lockedUntil: 0 };
+  }
+  return entry;
+}
+
+function recordLoginFailure(ip) {
+  const state = getRateLimitState(ip);
+  state.count += 1;
+  if (state.count >= AUTH_MAX_ATTEMPTS) {
+    state.lockedUntil = Date.now() + AUTH_LOCKOUT_MS;
+  }
+  loginAttempts.set(ip, state);
 }
 
 async function listAppDirectories() {
@@ -87,7 +313,223 @@ async function getApps() {
   return apps;
 }
 
-function renderPage(apps) {
+function renderAuthPage({ authenticatedUser, needsSetup, error, notice, nextUrl, usernameInput, csrfToken }) {
+  const pageTitle = authenticatedUser ? 'Account' : needsSetup ? 'Set Up Account' : 'Sign In';
+
+  let cardContent = '';
+  if (authenticatedUser) {
+    cardContent = `
+        <header class="auth-header">
+            <h1>Signed in</h1>
+            <p>Active account: <span class="signed-in-user">${escapeHtml(authenticatedUser)}</span></p>
+        </header>
+        ${notice ? `<div class="alert alert-notice" role="status">${escapeHtml(notice)}</div>` : ''}
+        <div class="actions-row">
+            <a class="btn btn-primary" href="${escapeHtml(nextUrl)}">Open App Directory</a>
+            <form method="post" action="/auth.php" class="auth-form">
+                <input type="hidden" name="action" value="logout">
+                <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}">
+                <button type="submit" class="btn btn-secondary">Sign out</button>
+            </form>
+        </div>`;
+  } else if (needsSetup) {
+    cardContent = `
+        <header class="auth-header">
+            <h1>Create admin account</h1>
+            <p>Set your username and password to enable sign-in for this directory.</p>
+        </header>
+        ${error ? `<div class="alert alert-error" role="alert">${escapeHtml(error)}</div>` : ''}
+        <form method="post" action="/auth.php" class="auth-form" autocomplete="off">
+            <input type="hidden" name="action" value="setup">
+            <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}">
+            <input type="hidden" name="next" value="${escapeHtml(nextUrl)}">
+            <div class="field">
+                <label for="setup-username">Username</label>
+                <input id="setup-username" name="username" type="text" required minlength="3" maxlength="64" pattern="[a-zA-Z0-9._@-]{3,64}" autocomplete="username" value="${escapeHtml(usernameInput)}">
+            </div>
+            <div class="field">
+                <label for="setup-password">Password</label>
+                <input id="setup-password" name="password" type="password" required minlength="${AUTH_MIN_PASSWORD_LEN}" autocomplete="new-password">
+            </div>
+            <div class="field">
+                <label for="setup-confirm">Confirm password</label>
+                <input id="setup-confirm" name="password_confirm" type="password" required minlength="${AUTH_MIN_PASSWORD_LEN}" autocomplete="new-password">
+            </div>
+            <button type="submit" class="btn btn-primary">Save and sign in</button>
+        </form>
+        <footer class="auth-footer">
+            <span>First-run setup</span>
+            <span>Locked after first save</span>
+        </footer>`;
+  } else {
+    cardContent = `
+        <header class="auth-header">
+            <h1>Sign in</h1>
+            <p>Enter your credentials to access the hosted directory.</p>
+        </header>
+        ${error ? `<div class="alert alert-error" role="alert">${escapeHtml(error)}</div>` : ''}
+        ${notice ? `<div class="alert alert-notice" role="status">${escapeHtml(notice)}</div>` : ''}
+        <form method="post" action="/auth.php" class="auth-form">
+            <input type="hidden" name="action" value="login">
+            <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}">
+            <input type="hidden" name="next" value="${escapeHtml(nextUrl)}">
+            <div class="field">
+                <label for="login-username">Username</label>
+                <input id="login-username" name="username" type="text" required autocomplete="username" value="${escapeHtml(usernameInput)}">
+            </div>
+            <div class="field">
+                <label for="login-password">Password</label>
+                <input id="login-password" name="password" type="password" required autocomplete="current-password">
+            </div>
+            <button type="submit" class="btn btn-primary">Sign in</button>
+        </form>
+        <footer class="auth-footer">
+            <span>Protected session</span>
+            <span>App Directory</span>
+        </footer>`;
+  }
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex, nofollow">
+<title>${escapeHtml(pageTitle)} · App Directory</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet">
+<style>
+:root {
+    --bg: #0b0f17;
+    --surface: #121824;
+    --surface-hover: #171f2e;
+    --border: rgba(148, 163, 184, 0.14);
+    --border-hover: rgba(148, 163, 184, 0.30);
+    --divider: rgba(148, 163, 184, 0.10);
+    --text-primary: #f1f5f9;
+    --text-secondary: #94a3b8;
+    --text-muted: #8b9bb4;
+    --accent: #3b5bdb;
+    --accent-hover: #4c6ef5;
+    --accent-focus: #748ffc;
+    --danger-bg: rgba(220, 38, 38, 0.12);
+    --danger-border: rgba(248, 113, 113, 0.35);
+    --danger-text: #fca5a5;
+    --notice-bg: rgba(22, 163, 74, 0.12);
+    --notice-border: rgba(74, 222, 128, 0.32);
+    --notice-text: #86efac;
+    --radius-card: 12px;
+    --radius-control: 8px;
+    --ease: cubic-bezier(0.16, 1, 0.3, 1);
+}
+*, *::before, *::after { box-sizing: border-box; }
+body {
+    margin: 0;
+    min-height: 100vh;
+    padding: 32px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    font-size: 15px;
+    line-height: 1.5;
+    color: var(--text-primary);
+    background-color: var(--bg);
+    background-image: radial-gradient(ellipse 80% 50% at 50% -15%, rgba(59, 91, 219, 0.10), transparent 70%);
+    -webkit-font-smoothing: antialiased;
+}
+.auth-card {
+    width: 100%;
+    max-width: 420px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-card);
+    padding: 32px;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+}
+.auth-header h1 {
+    margin: 0 0 6px;
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 24px;
+    font-weight: 700;
+    line-height: 1.2;
+    letter-spacing: -0.02em;
+    color: var(--text-primary);
+}
+.auth-header p { margin: 0; font-size: 14px; color: var(--text-secondary); }
+.alert { padding: 12px 14px; border-radius: var(--radius-control); font-size: 13px; line-height: 1.45; }
+.alert-error { background: var(--danger-bg); border: 1px solid var(--danger-border); color: var(--danger-text); }
+.alert-notice { background: var(--notice-bg); border: 1px solid var(--notice-border); color: var(--notice-text); }
+.auth-form { display: flex; flex-direction: column; gap: 16px; }
+.field { display: flex; flex-direction: column; gap: 6px; }
+.field label { font-size: 13px; font-weight: 500; color: var(--text-primary); }
+.field input {
+    width: 100%;
+    height: 42px;
+    padding: 0 12px;
+    font-family: inherit;
+    font-size: 14px;
+    color: var(--text-primary);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-control);
+    outline: none;
+    transition: border-color 180ms var(--ease), box-shadow 180ms var(--ease);
+}
+.field input:hover { border-color: var(--border-hover); }
+.field input:focus-visible { border-color: var(--accent-focus); box-shadow: 0 0 0 3px rgba(116, 143, 252, 0.22); }
+.btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 42px;
+    padding: 0 18px;
+    border-radius: var(--radius-control);
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 500;
+    text-decoration: none;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: background-color 180ms var(--ease), border-color 180ms var(--ease);
+}
+.btn:focus-visible { outline: 2px solid var(--accent-focus); outline-offset: 2px; }
+.btn-primary { background: var(--accent); color: #ffffff; }
+.btn-primary:hover { background: var(--accent-hover); }
+.btn-secondary { background: transparent; border-color: var(--border-hover); color: var(--text-primary); }
+.btn-secondary:hover { background: var(--surface-hover); border-color: var(--accent-focus); }
+.signed-in-user { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; color: var(--text-primary); }
+.actions-row { display: flex; flex-direction: column; gap: 10px; }
+.auth-footer {
+    padding-top: 16px;
+    border-top: 1px solid var(--divider);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+    color: var(--text-muted);
+}
+@media (max-width: 480px) {
+    .auth-card { padding: 24px 20px; }
+    .field input, .btn { height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition-duration: 0.01ms !important; }
+}
+</style>
+</head>
+<body>
+<main class="auth-card">${cardContent}
+</main>
+</body>
+</html>
+`;
+}
+
+function renderPage(apps, currentUser, csrfToken) {
   const appCountLabel =
     apps.length === 1 ? '1 application' : `${apps.length} applications`;
 
@@ -312,10 +754,46 @@ body {
     color: var(--text-muted);
 }
 
+.header-actions {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
 .search-wrap {
     position: relative;
     flex: 0 1 280px;
     min-width: 220px;
+}
+
+.logout-form {
+    margin: 0;
+}
+
+.btn-signout {
+    height: 40px;
+    padding: 0 16px;
+    border-radius: var(--radius-control);
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 180ms var(--ease), border-color 180ms var(--ease);
+}
+
+.btn-signout:hover {
+    background: var(--surface-hover);
+    border-color: var(--border-hover);
+}
+
+.btn-signout:focus-visible {
+    outline: 2px solid var(--accent-focus);
+    outline-offset: 2px;
 }
 
 .search-icon {
@@ -617,9 +1095,19 @@ body {
                 <span>Hosted directory</span>
                 <span aria-hidden="true">&middot;</span>
                 <span class="header-count" id="app-count">${escapeHtml(appCountLabel)}</span>
+                <span aria-hidden="true">&middot;</span>
+                <span>${escapeHtml(currentUser)}</span>
             </p>
         </div>
+
+        <div class="header-actions">
 ${searchHtml}
+            <form method="post" action="/auth.php" class="logout-form">
+                <input type="hidden" name="action" value="logout">
+                <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}">
+                <button type="submit" class="btn-signout">Sign out</button>
+            </form>
+        </div>
     </header>
 
     <section class="apps" aria-label="Application list">
@@ -635,20 +1123,121 @@ ${scriptHtml}
 }
 
 const app = express();
+app.set('trust proxy', 1);
+app.use(express.urlencoded({ extended: false }));
 
-app.get('/', async (_req, res, next) => {
+app.all(['/auth.php', '/auth'], (req, res) => {
+  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+  res.set('Pragma', 'no-cache');
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.set('Referrer-Policy', 'same-origin');
+
+  let session = getOrCreateSession(req, res);
+  let creds = getConfiguredCredentials();
+  let needsSetup = creds === null;
+  let error = '';
+  let notice = '';
+  const nextUrl = sanitizeRedirect(req.body?.next ?? req.query?.next ?? '/');
+  let usernameInput = '';
+
+  if (req.method === 'POST') {
+    const action = String(req.body?.action || 'login');
+    const csrf = String(req.body?.csrf_token || '');
+
+    if (!isSameOriginPost(req) || !safeTimingEqual(session.csrfToken, csrf)) {
+      error = 'Your session expired. Please refresh and try again.';
+    } else if (action === 'logout') {
+      session = rotateSession(req, res, session, null);
+      notice = 'You have been signed out.';
+      creds = getConfiguredCredentials();
+      needsSetup = creds === null;
+    } else if (action === 'setup' && needsSetup) {
+      usernameInput = String(req.body?.username || '').trim();
+      const password = String(req.body?.password || '');
+      const confirm = String(req.body?.password_confirm || '');
+
+      if (!/^[a-zA-Z0-9._@-]{3,64}$/.test(usernameInput)) {
+        error = 'Username must be 3–64 characters using letters, numbers, or . _ @ -';
+      } else if (password.length < AUTH_MIN_PASSWORD_LEN) {
+        error = `Password must be at least ${AUTH_MIN_PASSWORD_LEN} characters long.`;
+      } else if (!safeTimingEqual(password, confirm)) {
+        error = 'Passwords do not match.';
+      } else {
+        claimedAccount = {
+          source: 'claimed',
+          username: usernameInput,
+          passwordPlain: null,
+          scryptHash: hashPasswordScrypt(password),
+        };
+        rotateSession(req, res, session, usernameInput);
+        return res.redirect(302, nextUrl);
+      }
+    } else if (action === 'login' && !needsSetup) {
+      const clientIp = req.ip || 'unknown';
+      const rate = getRateLimitState(clientIp);
+      usernameInput = String(req.body?.username || '').trim();
+      const password = String(req.body?.password || '');
+
+      if (rate.lockedUntil > Date.now()) {
+        const mins = Math.max(1, Math.ceil((rate.lockedUntil - Date.now()) / 60000));
+        error = `Too many failed attempts. Try again in ${mins} minute${mins === 1 ? '' : 's'}.`;
+      } else if (!usernameInput || !password) {
+        error = 'Enter both your username and password.';
+      } else {
+        const matchedUser = verifyLoginCredentials(usernameInput, password);
+        if (matchedUser) {
+          loginAttempts.delete(clientIp);
+          rotateSession(req, res, session, matchedUser);
+          return res.redirect(302, nextUrl);
+        }
+        recordLoginFailure(clientIp);
+        error = 'Invalid username or password.';
+      }
+    } else {
+      error = 'Unsupported authentication request.';
+    }
+  }
+
+  return res.type('html').send(
+    renderAuthPage({
+      authenticatedUser: session.user,
+      needsSetup,
+      error,
+      notice,
+      nextUrl,
+      usernameInput,
+      csrfToken: session.csrfToken,
+    })
+  );
+});
+
+app.get(['/', '/index.php'], async (req, res, next) => {
   try {
+    const session = getOrCreateSession(req, res);
+    if (!session.user) {
+      const nextTarget = sanitizeRedirect(req.originalUrl || '/');
+      return res.redirect(302, `/auth.php?next=${encodeURIComponent(nextTarget)}`);
+    }
+
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    res.set('Pragma', 'no-cache');
     const apps = await getApps();
-    res.type('html').send(renderPage(apps));
+    return res.type('html').send(renderPage(apps, session.user, session.csrfToken));
   } catch (error) {
-    next(error);
+    return next(error);
   }
 });
 
-// Serve files only from valid visible app subdirectories.
+// Serve files only from valid visible app subdirectories when authenticated.
 app.use(async (req, res, next) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     return next();
+  }
+
+  const session = getOrCreateSession(req, res);
+  if (!session.user) {
+    const nextTarget = sanitizeRedirect(req.originalUrl || '/');
+    return res.redirect(302, `/auth.php?next=${encodeURIComponent(nextTarget)}`);
   }
 
   const parts = req.path.split('/').filter(Boolean);
