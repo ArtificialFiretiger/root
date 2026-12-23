@@ -1,0 +1,24 @@
+
+name: Build and Deploy Vite
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: FTP Deploy
+        env:
+          FTP_HOST: ${{ secrets.FTP_SERVER }}
+          FTP_USER: ${{ secrets.FTP_USERNAME }}
+          FTP_PASS: ${{ secrets.FTP_PASSWORD }}
+          FTP_PORT: 21
+          FTP_REMOTE_DIR: /public_html/
+          FTP_LOCAL_DIR: ./
+        run: node ftp-upload.cjs
