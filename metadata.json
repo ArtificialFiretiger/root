@@ -1,0 +1,5 @@
+{
+  "name": "App Directory",
+  "description": "Browse and launch hosted applications from subdirectories with optional metadata.json descriptors.",
+  "requestFramePermissions": []
+}
