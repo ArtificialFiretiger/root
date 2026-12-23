@@ -1,44 +1,137 @@
 <?php
-$dirs = [];
-$ignoredDirs = ['node_modules'];
-$entries = @scandir(__DIR__);
+header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+header('Pragma: no-cache');
 
-if (is_array($entries)) {
-    foreach ($entries as $entry) {
-        if ($entry === '.' || $entry === '..' || $entry[0] === '.' || in_array($entry, $ignoredDirs, true)) {
-            continue;
-        }
-        if (is_dir(__DIR__ . DIRECTORY_SEPARATOR . $entry)) {
-            $dirs[] = $entry;
+$ignoredDirs = ['node_modules'];
+$disabledRaw = function_exists('ini_get') ? (string) @ini_get('disable_functions') : '';
+$disabledFunctions = array_filter(array_map('trim', explode(',', strtolower($disabledRaw))));
+
+$canCall = function ($fn) use ($disabledFunctions) {
+    return function_exists($fn) && !in_array(strtolower($fn), $disabledFunctions, true);
+};
+
+$scanRoots = [__DIR__];
+if (!empty($_SERVER['SCRIPT_FILENAME'])) {
+    $scriptDir = dirname($_SERVER['SCRIPT_FILENAME']);
+    if ($scriptDir !== '' && @is_dir($scriptDir)) {
+        $realScript = @realpath($scriptDir);
+        $realBase = @realpath(__DIR__);
+        if ($realScript !== false && $realScript !== $realBase) {
+            array_unshift($scanRoots, $scriptDir);
         }
     }
-    natcasesort($dirs);
-    $dirs = array_values($dirs);
 }
 
-$apps = [];
+$foundAppsByFolder = [];
 
-foreach ($dirs as $dir) {
-    $metadataFile = __DIR__ . DIRECTORY_SEPARATOR . $dir . DIRECTORY_SEPARATOR . 'metadata.json';
+if ($canCall('clearstatcache')) {
+    clearstatcache();
+}
 
-    // Default values if metadata.json is missing
-    $app = [
-        'folder' => $dir,
-        'name' => ucwords(str_replace(['-', '_'], ' ', $dir)),
-        'description' => 'No description available.'
-    ];
+foreach ($scanRoots as $rootDir) {
+    $rootEntries = [];
 
-    if (is_file($metadataFile) && is_readable($metadataFile)) {
-        $json = file_get_contents($metadataFile);
-        $metadata = json_decode($json, true);
-
-        if (is_array($metadata)) {
-            $app['name'] = $metadata['name'] ?? $app['name'];
-            $app['description'] = $metadata['description'] ?? $app['description'];
+    if (class_exists('DirectoryIterator')) {
+        try {
+            $iterator = new DirectoryIterator($rootDir);
+            foreach ($iterator as $fileInfo) {
+                if ($fileInfo->isDot()) {
+                    continue;
+                }
+                if ($fileInfo->isDir()) {
+                    $rootEntries[] = $fileInfo->getFilename();
+                }
+            }
+        } catch (Throwable $e) {
+            $rootEntries = [];
         }
     }
 
-    $apps[] = $app;
+    if (empty($rootEntries) && $canCall('opendir') && $canCall('readdir') && $canCall('closedir')) {
+        $handle = @opendir($rootDir);
+        if ($handle !== false) {
+            while (($entry = readdir($handle)) !== false) {
+                if ($entry === '.' || $entry === '..') {
+                    continue;
+                }
+                if (@is_dir($rootDir . DIRECTORY_SEPARATOR . $entry)) {
+                    $rootEntries[] = $entry;
+                }
+            }
+            closedir($handle);
+        }
+    }
+
+    if (empty($rootEntries) && $canCall('scandir')) {
+        $scanned = @scandir($rootDir);
+        if (is_array($scanned)) {
+            foreach ($scanned as $entry) {
+                if ($entry === '.' || $entry === '..') {
+                    continue;
+                }
+                if (@is_dir($rootDir . DIRECTORY_SEPARATOR . $entry)) {
+                    $rootEntries[] = $entry;
+                }
+            }
+        }
+    }
+
+    if (empty($rootEntries) && $canCall('glob')) {
+        $globDirs = @glob($rootDir . DIRECTORY_SEPARATOR . '*', GLOB_ONLYDIR);
+        if (is_array($globDirs)) {
+            foreach ($globDirs as $fullPath) {
+                $rootEntries[] = basename($fullPath);
+            }
+        }
+    }
+
+    foreach ($rootEntries as $dir) {
+        if ($dir === '' || $dir[0] === '.' || in_array($dir, $ignoredDirs, true)) {
+            continue;
+        }
+        if (isset($foundAppsByFolder[$dir])) {
+            continue;
+        }
+
+        $metadataFile = $rootDir . DIRECTORY_SEPARATOR . $dir . DIRECTORY_SEPARATOR . 'metadata.json';
+
+        // Default values if metadata.json is missing
+        $app = [
+            'folder' => $dir,
+            'name' => ucwords(str_replace(['-', '_'], ' ', $dir)),
+            'description' => 'No description available.'
+        ];
+
+        if (@is_file($metadataFile) && @is_readable($metadataFile)) {
+            $json = @file_get_contents($metadataFile);
+            if (is_string($json)) {
+                // Strip UTF-8 BOM if present
+                if (strncmp($json, "\xEF\xBB\xBF", 3) === 0) {
+                    $json = substr($json, 3);
+                }
+                $metadata = json_decode($json, true);
+
+                if (is_array($metadata)) {
+                    if (isset($metadata['name']) && $metadata['name'] !== '') {
+                        $app['name'] = (string) $metadata['name'];
+                    }
+                    if (isset($metadata['description']) && $metadata['description'] !== '') {
+                        $app['description'] = (string) $metadata['description'];
+                    }
+                }
+            }
+        }
+
+        $foundAppsByFolder[$dir] = $app;
+    }
+}
+
+$dirs = array_keys($foundAppsByFolder);
+natcasesort($dirs);
+
+$apps = [];
+foreach ($dirs as $dir) {
+    $apps[] = $foundAppsByFolder[$dir];
 }
 
 $appCount = count($apps);
