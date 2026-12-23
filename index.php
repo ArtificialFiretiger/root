@@ -1,9 +1,4 @@
 <?php
-//require_once __DIR__ . '/auth.php';
-//require_auth();
-
-$currentUser = current_auth_user() ?? 'admin';
-$authCsrfToken = auth_csrf_token();
 
 header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
 header('Pragma: no-cache');
