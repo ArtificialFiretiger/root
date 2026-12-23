@@ -529,7 +529,7 @@ body {
 `;
 }
 
-function renderPage(apps, currentUser, csrfToken) {
+function renderPage(apps) {
   const appCountLabel =
     apps.length === 1 ? '1 application' : `${apps.length} applications`;
 
@@ -1095,19 +1095,9 @@ body {
                 <span>Hosted directory</span>
                 <span aria-hidden="true">&middot;</span>
                 <span class="header-count" id="app-count">${escapeHtml(appCountLabel)}</span>
-                <span aria-hidden="true">&middot;</span>
-                <span>${escapeHtml(currentUser)}</span>
             </p>
         </div>
-
-        <div class="header-actions">
 ${searchHtml}
-            <form method="post" action="/auth.php" class="logout-form">
-                <input type="hidden" name="action" value="logout">
-                <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}">
-                <button type="submit" class="btn-signout">Sign out</button>
-            </form>
-        </div>
     </header>
 
     <section class="apps" aria-label="Application list">
@@ -1211,33 +1201,21 @@ app.all(['/auth.php', '/auth'], (req, res) => {
   );
 });
 
-app.get(['/', '/index.php'], async (req, res, next) => {
+app.get(['/', '/index.php'], async (_req, res, next) => {
   try {
-    const session = getOrCreateSession(req, res);
-    if (!session.user) {
-      const nextTarget = sanitizeRedirect(req.originalUrl || '/');
-      return res.redirect(302, `/auth.php?next=${encodeURIComponent(nextTarget)}`);
-    }
-
     res.set('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
     res.set('Pragma', 'no-cache');
     const apps = await getApps();
-    return res.type('html').send(renderPage(apps, session.user, session.csrfToken));
+    return res.type('html').send(renderPage(apps));
   } catch (error) {
     return next(error);
   }
 });
 
-// Serve files only from valid visible app subdirectories when authenticated.
+// Serve files only from valid visible app subdirectories.
 app.use(async (req, res, next) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     return next();
-  }
-
-  const session = getOrCreateSession(req, res);
-  if (!session.user) {
-    const nextTarget = sanitizeRedirect(req.originalUrl || '/');
-    return res.redirect(302, `/auth.php?next=${encodeURIComponent(nextTarget)}`);
   }
 
   const parts = req.path.split('/').filter(Boolean);

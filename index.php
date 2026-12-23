@@ -369,46 +369,10 @@ body {
     color: var(--text-muted);
 }
 
-.header-actions {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    flex-wrap: wrap;
-}
-
 .search-wrap {
     position: relative;
     flex: 0 1 280px;
     min-width: 220px;
-}
-
-.logout-form {
-    margin: 0;
-}
-
-.btn-signout {
-    height: 40px;
-    padding: 0 16px;
-    border-radius: var(--radius-control);
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--text-primary);
-    font-family: inherit;
-    font-size: 13px;
-    font-weight: 500;
-    white-space: nowrap;
-    cursor: pointer;
-    transition: background-color 180ms var(--ease), border-color 180ms var(--ease);
-}
-
-.btn-signout:hover {
-    background: var(--surface-hover);
-    border-color: var(--border-hover);
-}
-
-.btn-signout:focus-visible {
-    outline: 2px solid var(--accent-focus);
-    outline-offset: 2px;
 }
 
 .search-icon {
@@ -794,35 +758,25 @@ body {
                 <span>Hosted directory</span>
                 <span aria-hidden="true">&middot;</span>
                 <span class="header-count" id="app-count"><?= htmlspecialchars($appCountLabel, ENT_QUOTES, 'UTF-8') ?></span>
-                <span aria-hidden="true">&middot;</span>
-                <span><?= htmlspecialchars($currentUser, ENT_QUOTES, 'UTF-8') ?></span>
             </p>
         </div>
 
-        <div class="header-actions">
-            <?php if (!empty($apps)): ?>
-                <div class="search-wrap">
-                    <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <circle cx="11" cy="11" r="8"></circle>
-                        <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
-                    </svg>
-                    <input
-                        id="app-search"
-                        class="search-input"
-                        type="search"
-                        placeholder="Filter applications..."
-                        aria-label="Filter applications"
-                        autocomplete="off"
-                    >
-                </div>
-            <?php endif; ?>
-
-            <form method="post" action="<?= htmlspecialchars(auth_endpoint_url(), ENT_QUOTES, 'UTF-8') ?>" class="logout-form">
-                <input type="hidden" name="action" value="logout">
-                <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($authCsrfToken, ENT_QUOTES, 'UTF-8') ?>">
-                <button type="submit" class="btn-signout">Sign out</button>
-            </form>
-        </div>
+        <?php if (!empty($apps)): ?>
+            <div class="search-wrap">
+                <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="8"></circle>
+                    <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                </svg>
+                <input
+                    id="app-search"
+                    class="search-input"
+                    type="search"
+                    placeholder="Filter applications..."
+                    aria-label="Filter applications"
+                    autocomplete="off"
+                >
+            </div>
+        <?php endif; ?>
     </header>
 
     <section class="apps" aria-label="Application list">
