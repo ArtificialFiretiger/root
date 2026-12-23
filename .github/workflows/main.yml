@@ -14,7 +14,7 @@ jobs:
 
     steps:
       - name: dir
-        run: ls-lah
+        run: ls -lah
       - name: FTP Deploy
         env:
           FTP_HOST: ${{ secrets.FTP_SERVER }}
