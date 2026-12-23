@@ -2,127 +2,260 @@
 header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
 header('Pragma: no-cache');
 
+$debugMode = isset($_GET['debug']) && $_GET['debug'] === '1';
+if ($debugMode) {
+    header('X-Robots-Tag: noindex, nofollow');
+    error_reporting(E_ALL);
+}
+
 $ignoredDirs = ['node_modules'];
 $disabledRaw = function_exists('ini_get') ? (string) @ini_get('disable_functions') : '';
 $disabledFunctions = array_filter(array_map('trim', explode(',', strtolower($disabledRaw))));
+$openBasedir = function_exists('ini_get') ? (string) @ini_get('open_basedir') : '';
 
 $canCall = function ($fn) use ($disabledFunctions) {
     return function_exists($fn) && !in_array(strtolower($fn), $disabledFunctions, true);
 };
 
-$scanRoots = [__DIR__];
+if ($canCall('clearstatcache')) {
+    clearstatcache(true);
+}
+
+$candidateRoots = [
+    ['label' => '__DIR__', 'path' => __DIR__],
+];
+
 if (!empty($_SERVER['SCRIPT_FILENAME'])) {
-    $scriptDir = dirname($_SERVER['SCRIPT_FILENAME']);
-    if ($scriptDir !== '' && @is_dir($scriptDir)) {
-        $realScript = @realpath($scriptDir);
-        $realBase = @realpath(__DIR__);
-        if ($realScript !== false && $realScript !== $realBase) {
-            array_unshift($scanRoots, $scriptDir);
-        }
+    $candidateRoots[] = ['label' => 'dirname(SCRIPT_FILENAME)', 'path' => dirname($_SERVER['SCRIPT_FILENAME'])];
+}
+
+if ($canCall('getcwd')) {
+    $cwd = @getcwd();
+    if (is_string($cwd) && $cwd !== '') {
+        $candidateRoots[] = ['label' => 'getcwd()', 'path' => $cwd];
+    }
+}
+
+$scanRoots = [];
+$seenRealPaths = [];
+foreach ($candidateRoots as $candidate) {
+    $path = $candidate['path'];
+    if (!is_string($path) || $path === '') {
+        continue;
+    }
+    $resolved = @realpath($path);
+    $key = $resolved !== false ? $resolved : $path;
+    if (!isset($seenRealPaths[$key])) {
+        $seenRealPaths[$key] = true;
+        $scanRoots[] = [
+            'label' => $candidate['label'],
+            'path' => $path,
+            'realpath' => $resolved !== false ? $resolved : '(unresolved)',
+            'is_dir' => @is_dir($path),
+            'is_readable' => @is_readable($path),
+        ];
     }
 }
 
 $foundAppsByFolder = [];
+$debugReport = [
+    'roots' => [],
+    'errors' => [],
+];
 
-if ($canCall('clearstatcache')) {
-    clearstatcache();
-}
+foreach ($scanRoots as $rootInfo) {
+    $rootDir = $rootInfo['path'];
+    $methodResults = [];
+    $allRawEntries = [];
 
-foreach ($scanRoots as $rootDir) {
-    $rootEntries = [];
-
+    // 1. DirectoryIterator
     if (class_exists('DirectoryIterator')) {
+        $iterEntries = [];
         try {
             $iterator = new DirectoryIterator($rootDir);
             foreach ($iterator as $fileInfo) {
                 if ($fileInfo->isDot()) {
                     continue;
                 }
-                if ($fileInfo->isDir()) {
-                    $rootEntries[] = $fileInfo->getFilename();
-                }
+                $name = $fileInfo->getFilename();
+                $iterEntries[] = $name;
+                $allRawEntries[$name] = true;
             }
+            $methodResults['DirectoryIterator'] = 'ok (' . count($iterEntries) . ' entries)';
         } catch (Throwable $e) {
-            $rootEntries = [];
+            $methodResults['DirectoryIterator'] = 'error: ' . $e->getMessage();
+            $debugReport['errors'][] = 'DirectoryIterator(' . $rootDir . '): ' . $e->getMessage();
         }
+    } else {
+        $methodResults['DirectoryIterator'] = 'unavailable';
     }
 
-    if (empty($rootEntries) && $canCall('opendir') && $canCall('readdir') && $canCall('closedir')) {
+    // 2. opendir / readdir
+    if ($canCall('opendir') && $canCall('readdir') && $canCall('closedir')) {
         $handle = @opendir($rootDir);
         if ($handle !== false) {
+            $count = 0;
             while (($entry = readdir($handle)) !== false) {
                 if ($entry === '.' || $entry === '..') {
                     continue;
                 }
-                if (@is_dir($rootDir . DIRECTORY_SEPARATOR . $entry)) {
-                    $rootEntries[] = $entry;
-                }
+                $allRawEntries[$entry] = true;
+                $count++;
             }
             closedir($handle);
+            $methodResults['opendir/readdir'] = 'ok (' . $count . ' entries)';
+        } else {
+            $lastErr = $canCall('error_get_last') ? error_get_last() : null;
+            $methodResults['opendir/readdir'] = 'failed' . ($lastErr ? ': ' . $lastErr['message'] : '');
         }
+    } else {
+        $methodResults['opendir/readdir'] = 'disabled';
     }
 
-    if (empty($rootEntries) && $canCall('scandir')) {
+    // 3. scandir
+    if ($canCall('scandir')) {
         $scanned = @scandir($rootDir);
         if (is_array($scanned)) {
+            $count = 0;
             foreach ($scanned as $entry) {
                 if ($entry === '.' || $entry === '..') {
                     continue;
                 }
-                if (@is_dir($rootDir . DIRECTORY_SEPARATOR . $entry)) {
-                    $rootEntries[] = $entry;
-                }
+                $allRawEntries[$entry] = true;
+                $count++;
             }
+            $methodResults['scandir'] = 'ok (' . $count . ' entries)';
+        } else {
+            $lastErr = $canCall('error_get_last') ? error_get_last() : null;
+            $methodResults['scandir'] = 'failed' . ($lastErr ? ': ' . $lastErr['message'] : '');
         }
+    } else {
+        $methodResults['scandir'] = 'disabled';
     }
 
-    if (empty($rootEntries) && $canCall('glob')) {
-        $globDirs = @glob($rootDir . DIRECTORY_SEPARATOR . '*', GLOB_ONLYDIR);
+    // 4. glob (with GLOB_ONLYDIR and general wildcard)
+    $globOnlyDirs = [];
+    if ($canCall('glob')) {
+        $globAll = @glob(rtrim($rootDir, '/\\') . DIRECTORY_SEPARATOR . '*');
+        $globDirs = @glob(rtrim($rootDir, '/\\') . DIRECTORY_SEPARATOR . '*', GLOB_ONLYDIR);
+        if (is_array($globAll)) {
+            foreach ($globAll as $fullPath) {
+                $allRawEntries[basename($fullPath)] = true;
+            }
+        }
         if (is_array($globDirs)) {
             foreach ($globDirs as $fullPath) {
-                $rootEntries[] = basename($fullPath);
+                $base = basename($fullPath);
+                $globOnlyDirs[$base] = true;
+                $allRawEntries[$base] = true;
             }
+        }
+        $methodResults['glob(*)'] = is_array($globAll) ? 'ok (' . count($globAll) . ' entries)' : 'failed';
+        $methodResults['glob(GLOB_ONLYDIR)'] = is_array($globDirs) ? 'ok (' . count($globDirs) . ' dirs)' : 'failed';
+    } else {
+        $methodResults['glob'] = 'disabled';
+    }
+
+    $entryNames = array_keys($allRawEntries);
+    natcasesort($entryNames);
+
+    $entryDetails = [];
+
+    foreach ($entryNames as $dir) {
+        $fullPath = rtrim($rootDir, '/\\') . DIRECTORY_SEPARATOR . $dir;
+        $isDir = @is_dir($fullPath);
+        $isFile = @is_file($fullPath);
+        $isLink = @is_link($fullPath);
+        $isReadable = @is_readable($fullPath);
+        $inGlobOnlyDir = isset($globOnlyDirs[$dir]);
+        $permsRaw = @fileperms($fullPath);
+        $perms = $permsRaw !== false ? substr(sprintf('%o', $permsRaw), -4) : 'n/a';
+        $resolvedTarget = $isLink ? (@realpath($fullPath) ?: 'broken') : '';
+
+        if (!$isDir && $inGlobOnlyDir) {
+            $isDir = true;
+        }
+
+        if (!$isDir && $isLink && $resolvedTarget !== '' && $resolvedTarget !== 'broken') {
+            $isDir = @is_dir($resolvedTarget);
+        }
+
+        $status = 'INCLUDED';
+        $metaStatus = 'n/a';
+
+        if ($dir === '') {
+            $status = 'SKIPPED: empty name';
+        } elseif ($dir[0] === '.') {
+            $status = 'SKIPPED: hidden (starts with ".")';
+        } elseif (in_array($dir, $ignoredDirs, true)) {
+            $status = 'SKIPPED: ignoredDirs';
+        } elseif (!$isDir) {
+            $status = $isFile ? 'SKIPPED: file (not a directory)' : 'SKIPPED: is_dir() returned false';
+        } elseif (isset($foundAppsByFolder[$dir])) {
+            $status = 'SKIPPED: already listed from earlier root';
+        } else {
+            $metadataFile = $fullPath . DIRECTORY_SEPARATOR . 'metadata.json';
+
+            // Default values if metadata.json is missing
+            $app = [
+                'folder' => $dir,
+                'name' => ucwords(str_replace(['-', '_'], ' ', $dir)),
+                'description' => 'No description available.'
+            ];
+
+            if (@is_file($metadataFile)) {
+                if (@is_readable($metadataFile)) {
+                    $json = @file_get_contents($metadataFile);
+                    if (is_string($json)) {
+                        // Strip UTF-8 BOM if present
+                        if (strncmp($json, "\xEF\xBB\xBF", 3) === 0) {
+                            $json = substr($json, 3);
+                        }
+                        $metadata = json_decode($json, true);
+
+                        if (is_array($metadata)) {
+                            $metaStatus = 'valid JSON';
+                            if (isset($metadata['name']) && $metadata['name'] !== '') {
+                                $app['name'] = (string) $metadata['name'];
+                            }
+                            if (isset($metadata['description']) && $metadata['description'] !== '') {
+                                $app['description'] = (string) $metadata['description'];
+                            }
+                        } else {
+                            $jsonErr = function_exists('json_last_error_msg') ? json_last_error_msg() : ('code ' . json_last_error());
+                            $metaStatus = 'invalid JSON: ' . $jsonErr;
+                        }
+                    } else {
+                        $metaStatus = 'read failed';
+                    }
+                } else {
+                    $metaStatus = 'unreadable';
+                }
+            } else {
+                $metaStatus = 'missing (using defaults)';
+            }
+
+            $foundAppsByFolder[$dir] = $app;
+        }
+
+        if ($debugMode) {
+            $entryDetails[] = [
+                'name' => $dir,
+                'perms' => $perms,
+                'type' => $isDir ? ($isLink ? 'symlink->dir' : 'dir') : ($isFile ? 'file' : ($isLink ? 'symlink(' . $resolvedTarget . ')' : 'unknown')),
+                'readable' => $isReadable ? 'yes' : 'no',
+                'metadata' => $metaStatus,
+                'status' => $status,
+            ];
         }
     }
 
-    foreach ($rootEntries as $dir) {
-        if ($dir === '' || $dir[0] === '.' || in_array($dir, $ignoredDirs, true)) {
-            continue;
-        }
-        if (isset($foundAppsByFolder[$dir])) {
-            continue;
-        }
-
-        $metadataFile = $rootDir . DIRECTORY_SEPARATOR . $dir . DIRECTORY_SEPARATOR . 'metadata.json';
-
-        // Default values if metadata.json is missing
-        $app = [
-            'folder' => $dir,
-            'name' => ucwords(str_replace(['-', '_'], ' ', $dir)),
-            'description' => 'No description available.'
+    if ($debugMode) {
+        $debugReport['roots'][] = [
+            'info' => $rootInfo,
+            'methods' => $methodResults,
+            'entries' => $entryDetails,
         ];
-
-        if (@is_file($metadataFile) && @is_readable($metadataFile)) {
-            $json = @file_get_contents($metadataFile);
-            if (is_string($json)) {
-                // Strip UTF-8 BOM if present
-                if (strncmp($json, "\xEF\xBB\xBF", 3) === 0) {
-                    $json = substr($json, 3);
-                }
-                $metadata = json_decode($json, true);
-
-                if (is_array($metadata)) {
-                    if (isset($metadata['name']) && $metadata['name'] !== '') {
-                        $app['name'] = (string) $metadata['name'];
-                    }
-                    if (isset($metadata['description']) && $metadata['description'] !== '') {
-                        $app['description'] = (string) $metadata['description'];
-                    }
-                }
-            }
-        }
-
-        $foundAppsByFolder[$dir] = $app;
     }
 }
 
@@ -493,6 +626,90 @@ body {
     display: none !important;
 }
 
+.debug-panel {
+    margin-top: 40px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-card);
+    padding: 24px;
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--text-secondary);
+}
+
+.debug-panel h2 {
+    margin: 0 0 12px;
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.debug-panel h3 {
+    margin: 20px 0 8px;
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.debug-kv {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    gap: 4px 16px;
+    margin: 0 0 12px;
+}
+
+.debug-kv dt {
+    color: var(--text-muted);
+}
+
+.debug-kv dd {
+    margin: 0;
+    color: var(--text-primary);
+    word-break: break-all;
+}
+
+.debug-table-wrap {
+    overflow-x: auto;
+    margin-top: 8px;
+}
+
+.debug-table {
+    width: 100%;
+    border-collapse: collapse;
+    text-align: left;
+    font-variant-numeric: tabular-nums;
+}
+
+.debug-table th,
+.debug-table td {
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--divider);
+    white-space: nowrap;
+}
+
+.debug-table th {
+    color: var(--text-muted);
+    font-weight: 500;
+}
+
+.debug-ok {
+    color: #4ade80;
+}
+
+.debug-skip {
+    color: #fbbf24;
+}
+
+.debug-note {
+    margin: 16px 0 0;
+    font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    font-size: 13px;
+    color: var(--text-muted);
+}
+
 @media (max-width: 640px) {
     body {
         padding: 32px 16px 48px;
@@ -620,6 +837,91 @@ body {
         <?php endif; ?>
 
     </section>
+
+    <?php if ($debugMode): ?>
+        <?php
+        $scriptMtime = @filemtime(__FILE__);
+        $lastPhpError = $canCall('error_get_last') ? error_get_last() : null;
+        $esc = function ($v) {
+            return htmlspecialchars((string) $v, ENT_QUOTES, 'UTF-8');
+        };
+        ?>
+        <section class="debug-panel" aria-label="Directory diagnostics">
+            <h2>Directory Diagnostics</h2>
+            <dl class="debug-kv">
+                <dt>PHP Version</dt>
+                <dd><?= $esc(PHP_VERSION) ?> (<?= $esc(php_sapi_name()) ?>)</dd>
+                <dt>index.php Modified</dt>
+                <dd><?= $esc($scriptMtime ? date('c', $scriptMtime) : 'unknown') ?></dd>
+                <dt>DOCUMENT_ROOT</dt>
+                <dd><?= $esc($_SERVER['DOCUMENT_ROOT'] ?? '(unset)') ?></dd>
+                <dt>SCRIPT_FILENAME</dt>
+                <dd><?= $esc($_SERVER['SCRIPT_FILENAME'] ?? '(unset)') ?></dd>
+                <dt>open_basedir</dt>
+                <dd><?= $esc($openBasedir !== '' ? $openBasedir : '(none)') ?></dd>
+                <dt>disable_functions</dt>
+                <dd><?= $esc($disabledRaw !== '' ? $disabledRaw : '(none)') ?></dd>
+                <dt>Last PHP Error</dt>
+                <dd><?= $esc($lastPhpError ? ($lastPhpError['message'] . ' (line ' . $lastPhpError['line'] . ')') : '(none)') ?></dd>
+            </dl>
+
+            <?php if (!empty($debugReport['errors'])): ?>
+                <h3>Caught Errors</h3>
+                <?php foreach ($debugReport['errors'] as $err): ?>
+                    <p class="debug-skip"><?= $esc($err) ?></p>
+                <?php endforeach; ?>
+            <?php endif; ?>
+
+            <?php foreach ($debugReport['roots'] as $root): ?>
+                <h3>Root: <?= $esc($root['info']['label']) ?> — <?= $esc($root['info']['path']) ?></h3>
+                <dl class="debug-kv">
+                    <dt>realpath</dt>
+                    <dd><?= $esc($root['info']['realpath']) ?></dd>
+                    <dt>is_dir / is_readable</dt>
+                    <dd><?= $root['info']['is_dir'] ? 'yes' : 'no' ?> / <?= $root['info']['is_readable'] ? 'yes' : 'no' ?></dd>
+                    <?php foreach ($root['methods'] as $methodName => $methodStatus): ?>
+                        <dt><?= $esc($methodName) ?></dt>
+                        <dd><?= $esc($methodStatus) ?></dd>
+                    <?php endforeach; ?>
+                </dl>
+
+                <div class="debug-table-wrap">
+                    <table class="debug-table">
+                        <thead>
+                            <tr>
+                                <th>Entry</th>
+                                <th>Type</th>
+                                <th>Perms</th>
+                                <th>Readable</th>
+                                <th>metadata.json</th>
+                                <th>Result</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <?php if (empty($root['entries'])): ?>
+                                <tr>
+                                    <td colspan="6">No entries returned by any PHP directory method.</td>
+                                </tr>
+                            <?php else: ?>
+                                <?php foreach ($root['entries'] as $entry): ?>
+                                    <tr>
+                                        <td><?= $esc($entry['name']) ?></td>
+                                        <td><?= $esc($entry['type']) ?></td>
+                                        <td><?= $esc($entry['perms']) ?></td>
+                                        <td><?= $esc($entry['readable']) ?></td>
+                                        <td><?= $esc($entry['metadata']) ?></td>
+                                        <td class="<?= $entry['status'] === 'INCLUDED' ? 'debug-ok' : 'debug-skip' ?>"><?= $esc($entry['status']) ?></td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            <?php endif; ?>
+                        </tbody>
+                    </table>
+                </div>
+            <?php endforeach; ?>
+
+            <p class="debug-note">Remove <code>?debug=1</code> from the URL once troubleshooting is complete (or remove this debug block before leaving the page public).</p>
+        </section>
+    <?php endif; ?>
 
 </main>
 
